@@ -1,0 +1,313 @@
+"use client";
+
+import { useEffect, useRef, useState } from "react";
+import mqtt, { type MqttClient } from "mqtt";
+
+type Reading = { ppm: number; suhu: number; ec: number; t: number };
+type Conn = "wait" | "ok" | "off";
+
+const TOPIC = process.env.NEXT_PUBLIC_MQTT_TOPIC || "iot/air/data";
+const HOST = process.env.NEXT_PUBLIC_MQTT_HOST || "";
+const USERNAME = process.env.NEXT_PUBLIC_MQTT_USERNAME || "";
+const PASSWORD = process.env.NEXT_PUBLIC_MQTT_PASSWORD || "";
+const MAX_POINTS = 60;
+
+function statusOf(ppm: number | null) {
+  if (ppm === null)
+    return { key: "baik", label: "—", icon: "…", note: "menunggu data" };
+  if (ppm < 300)
+    return { key: "baik", label: "BAIK", icon: "✓", note: "< 300 ppm\n(contoh ambang)" };
+  if (ppm <= 600)
+    return { key: "cukup", label: "CUKUP", icon: "!", note: "300–600 ppm\n(contoh ambang)" };
+  return {
+    key: "perhatian",
+    label: "PERLU PERHATIAN",
+    icon: "✕",
+    note: "> 600 ppm\n(contoh ambang)",
+  };
+}
+
+function fmt(n: number | null, digits = 0) {
+  if (n === null || !isFinite(n)) return "—";
+  return n.toLocaleString("id-ID", {
+    minimumFractionDigits: digits,
+    maximumFractionDigits: digits,
+  });
+}
+
+function Gauge({ ppm }: { ppm: number | null }) {
+  const max = 1000;
+  const frac = ppm === null ? 0 : Math.min(Math.max(ppm / max, 0), 1);
+  const angle = Math.PI * (1 - frac); // 180° .. 0°
+  const cx = 130, cy = 118, r = 96;
+  const nx = cx + (r - 18) * Math.cos(angle);
+  const ny = cy - (r - 18) * Math.sin(angle);
+  const arc = (from: number, to: number, color: string) => {
+    const a1 = Math.PI * (1 - from), a2 = Math.PI * (1 - to);
+    const x1 = cx + r * Math.cos(a1), y1 = cy - r * Math.sin(a1);
+    const x2 = cx + r * Math.cos(a2), y2 = cy - r * Math.sin(a2);
+    return (
+      <path
+        d={`M ${x1} ${y1} A ${r} ${r} 0 0 1 ${x2} ${y2}`}
+        fill="none" stroke={color} strokeWidth="26" strokeLinecap="butt"
+      />
+    );
+  };
+  return (
+    <svg viewBox="0 0 260 140" style={{ width: "100%", maxWidth: 300, marginTop: 8 }} role="img" aria-label="Gauge PPM">
+      {arc(0, 0.3, "#1faa59")}
+      {arc(0.305, 0.6, "#f5a623")}
+      {arc(0.605, 1, "#d92d20")}
+      <line x1={cx} y1={cy} x2={nx} y2={ny} stroke="#fff" strokeWidth="5" strokeLinecap="round" />
+      <circle cx={cx} cy={cy} r="11" fill="#fff" />
+      <text x="14" y="138" fill="#a8d4ee" fontSize="14">0</text>
+      <text x="208" y="138" fill="#a8d4ee" fontSize="14">1000+</text>
+    </svg>
+  );
+}
+
+function Chart({ data }: { data: Reading[] }) {
+  const W = 720, H = 240, padL = 44, padR = 14, padT = 16, padB = 26;
+  const iw = W - padL - padR, ih = H - padT - padB;
+  const ppmMax = Math.max(400, ...data.map((d) => d.ppm)) * 1.15;
+  const x = (i: number) => padL + (data.length <= 1 ? iw / 2 : (i / (MAX_POINTS - 1)) * iw + ((MAX_POINTS - data.length) / (MAX_POINTS - 1)) * iw);
+  const yPpm = (v: number) => padT + ih - (v / ppmMax) * ih;
+  const ySuhu = (v: number) => padT + ih - ((v - 20) / 20) * ih; // 20–40 °C
+  const line = (pts: string[]) => pts.join(" ");
+  const ppmPts = data.map((d, i) => `${x(i)},${yPpm(d.ppm)}`);
+  const suhuPts = data.map((d, i) => `${x(i)},${ySuhu(d.suhu)}`);
+  const area =
+    data.length > 1
+      ? `M ${ppmPts.join(" L ")} L ${x(data.length - 1)},${padT + ih} L ${x(0)},${padT + ih} Z`
+      : "";
+  return (
+    <svg viewBox={`0 0 ${W} ${H}`} style={{ width: "100%", height: "auto" }} role="img" aria-label="Grafik realtime PPM">
+      {[0, 0.25, 0.5, 0.75, 1].map((f) => (
+        <g key={f}>
+          <line x1={padL} x2={W - padR} y1={padT + ih * f} y2={padT + ih * f} stroke="rgba(127,216,247,0.14)" />
+          <text x={padL - 8} y={padT + ih * f + 4} fill="#8fc3e2" fontSize="12" textAnchor="end">
+            {Math.round(ppmMax * (1 - f))}
+          </text>
+        </g>
+      ))}
+      <line x1={padL} x2={W - padR} y1={yPpm(300)} y2={yPpm(300)} stroke="#f5a623" strokeWidth="2" strokeDasharray="7 6" />
+      <text x={W - padR} y={yPpm(300) - 7} fill="#ffc44d" fontSize="13" textAnchor="end">ambang 300</text>
+      {area && <path d={area} fill="rgba(41,182,246,0.22)" />}
+      {data.length > 1 && (
+        <>
+          <polyline points={line(ppmPts)} fill="none" stroke="#29b6f6" strokeWidth="3.5" strokeLinejoin="round" strokeLinecap="round" />
+          <polyline points={line(suhuPts)} fill="none" stroke="#ffb74d" strokeWidth="2.5" strokeLinejoin="round" strokeLinecap="round" />
+        </>
+      )}
+      {data.length > 0 && (
+        <circle cx={x(data.length - 1)} cy={yPpm(data[data.length - 1].ppm)} r="5" fill="#29b6f6" stroke="#fff" strokeWidth="2" />
+      )}
+      {data.length === 0 && (
+        <text x={W / 2} y={H / 2} fill="#8fc3e2" fontSize="16" textAnchor="middle">
+          Menunggu data dari alat…
+        </text>
+      )}
+      <text x={padL} y={H - 6} fill="#8fc3e2" fontSize="12.5">data terakhir</text>
+      <text x={W - padR} y={H - 6} fill="#8fc3e2" fontSize="12.5" textAnchor="end">sekarang</text>
+    </svg>
+  );
+}
+
+export default function Page() {
+  const [conn, setConn] = useState<Conn>("wait");
+  const [demo, setDemo] = useState(false);
+  const [history, setHistory] = useState<Reading[]>([]);
+  const [lastAt, setLastAt] = useState<Date | null>(null);
+  const demoRef = useRef(false);
+  demoRef.current = demo;
+
+  const push = (r: Omit<Reading, "t">) => {
+    setHistory((h) => [...h.slice(-(MAX_POINTS - 1)), { ...r, t: Date.now() }]);
+    setLastAt(new Date());
+  };
+
+  // ?demo=1 auto-enables demo mode (also seeds history so chart looks alive)
+  useEffect(() => {
+    const q = new URLSearchParams(window.location.search);
+    if (q.get("demo") === "1") setDemo(true);
+  }, []);
+
+  // MQTT connection (always on; demo data only shown while demo active)
+  useEffect(() => {
+    if (!HOST) { setConn("off"); return; }
+    const client: MqttClient = mqtt.connect(`wss://${HOST}:8884/mqtt`, {
+      username: USERNAME,
+      password: PASSWORD,
+      clientId: `dashboard-ppm-${Math.random().toString(16).slice(2, 10)}`,
+      reconnectPeriod: 4000,
+      connectTimeout: 15000,
+      clean: true,
+    });
+    client.on("connect", () => {
+      setConn("ok");
+      client.subscribe(TOPIC, { qos: 0 });
+    });
+    client.on("reconnect", () => setConn("wait"));
+    client.on("close", () => setConn("off"));
+    client.on("offline", () => setConn("off"));
+    client.on("error", () => setConn("off"));
+    client.on("message", (_topic, payload) => {
+      if (demoRef.current) return;
+      try {
+        const j = JSON.parse(payload.toString());
+        const ppm = Number(j.ppm ?? j.tds);
+        const suhu = Number(j.suhu ?? j.temperature ?? j.temp);
+        let ec = Number(j.ec);
+        if (!isFinite(ppm)) return;
+        if (!isFinite(ec)) ec = ppm * 2;
+        push({ ppm, suhu: isFinite(suhu) ? suhu : 0, ec });
+      } catch {
+        /* ignore malformed */
+      }
+    });
+    return () => { client.end(true); };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Demo simulator
+  useEffect(() => {
+    if (!demo) return;
+    let ppm = 245, suhu = 28.4;
+    const seed: Reading[] = [];
+    for (let i = 0; i < 40; i++) {
+      ppm += (Math.random() - 0.5) * 14 + (250 - ppm) * 0.04;
+      ppm = Math.min(285, Math.max(215, ppm));
+      suhu += (Math.random() - 0.5) * 0.5 + (28.5 - suhu) * 0.05;
+      suhu = Math.min(30, Math.max(27, suhu));
+      seed.push({ ppm, suhu, ec: ppm * 2, t: Date.now() - (40 - i) * 5000 });
+    }
+    setHistory(seed);
+    setLastAt(new Date());
+    const id = setInterval(() => {
+      ppm += (Math.random() - 0.5) * 12 + (250 - ppm) * 0.05;
+      ppm = Math.min(285, Math.max(215, ppm));
+      suhu += (Math.random() - 0.5) * 0.4 + (28.5 - suhu) * 0.05;
+      suhu = Math.min(30, Math.max(27, suhu));
+      push({ ppm, suhu, ec: ppm * 2 });
+    }, 3000);
+    return () => clearInterval(id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [demo]);
+
+  const last = history.length ? history[history.length - 1] : null;
+  const st = statusOf(last ? last.ppm : null);
+  const connText = demo
+    ? "Mode Demo aktif"
+    : conn === "ok"
+      ? "Terhubung MQTT"
+      : conn === "wait"
+        ? "Menghubungkan…"
+        : "Terputus";
+  const lastText = lastAt
+    ? lastAt.toLocaleTimeString("id-ID", { timeZone: "Asia/Jakarta", hour12: false }) + " WIB"
+    : "—";
+
+  return (
+    <main className="wrap">
+      <div className="panel">
+        <header>
+          <div>
+            <h1>Dashboard Monitoring PPM Air</h1>
+            <p className="sub" style={{ fontWeight: 700, color: "#7fd8f7" }}>
+              Fakultas Ilmu Komputer Universitas Narotama
+            </p>
+            <p className="sub">
+              Mata Kuliah: Internet of Things (IoT)
+            </p>
+            <p className="sub">
+              HiveMQ Cloud &nbsp;•&nbsp; topic: <b>{TOPIC}</b> &nbsp;•&nbsp; update tiap 5 detik
+            </p>
+          </div>
+          <div className="head-right">
+            <div className={`conn ${demo ? "wait" : conn}`}>
+              <span className="dot" /> {connText}
+            </div>
+            <button
+              className={`demo-btn ${demo ? "on" : ""}`}
+              onClick={() => { setDemo(!demo); if (demo) setHistory([]); }}
+              aria-pressed={demo}
+            >
+              {demo ? "Matikan Mode Demo" : "Mode Demo"}
+            </button>
+          </div>
+        </header>
+
+        {demo && (
+          <div className="demo-banner">
+            Mode Demo aktif — data yang tampil adalah simulasi, bukan dari alat ESP32.
+          </div>
+        )}
+
+        <section className="grid">
+          <div className="card">
+            <h2>Kadar TDS / PPM</h2>
+            <div className="big">{fmt(last?.ppm ?? null)} <small>ppm</small></div>
+            <Gauge ppm={last?.ppm ?? null} />
+          </div>
+          <div className="card">
+            <h2>Suhu Air</h2>
+            <div className="deg">°C</div>
+            <div className="big">{fmt(last?.suhu ?? null, 1)} <small>°C</small></div>
+            <p className="note">DS18B20 waterproof<br />kompensasi ke 25 °C</p>
+          </div>
+          <div className={`card status-card ${st.key}`}>
+            <h2>Status Air</h2>
+            <div className="status-icon">{st.icon}</div>
+            <div className="big" style={{ fontSize: st.label.length > 6 ? 34 : undefined }}>{st.label}</div>
+            <p className="note" style={{ whiteSpace: "pre-line" }}>{st.note}</p>
+          </div>
+          <div className="card">
+            <h2>EC (25 °C)</h2>
+            <div className="big" style={{ marginTop: 26 }}>{fmt(last?.ec ?? null)}</div>
+            <div className="unit">µS/cm</div>
+            <p className="note" style={{ marginTop: 30 }}>PPM = EC × 0,5</p>
+          </div>
+        </section>
+
+        <section className="bottom">
+          <div className="card chart-card">
+            <h2>Grafik Realtime — PPM &amp; Suhu</h2>
+            <div className="legend">
+              <span>PPM</span>
+              <span className="lg-suhu">Suhu air (°C, skala 20–40)</span>
+              <span className="lg-ambang">Ambang 300 ppm</span>
+            </div>
+            <Chart data={history} />
+          </div>
+          <div className="card">
+            <h2>Contoh Ambang Status</h2>
+            <ul className="threshold-list">
+              <li><span className="tdot" style={{ background: "#1faa59" }} /> &lt; 300 ppm — Baik</li>
+              <li><span className="tdot" style={{ background: "#f5a623" }} /> 300–600 ppm — Cukup</li>
+              <li><span className="tdot" style={{ background: "#d92d20" }} /> &gt; 600 ppm — Perlu perhatian</li>
+            </ul>
+            <p className="note">Ambang disesuaikan<br />kebutuhan air</p>
+          </div>
+        </section>
+
+        <section className="card" style={{ marginTop: 22 }}>
+          <h2>Tim Penyusun</h2>
+          <p style={{ fontSize: 17, lineHeight: 1.7 }}>
+            Muhammad Ilham Jawahir
+            <br />
+            Kevin Snikov Rezus Sidupa
+          </p>
+          <p className="note">
+            Project tugas Mata Kuliah Internet of Things (IoT) — Fakultas Ilmu
+            Komputer Universitas Narotama
+          </p>
+        </section>
+
+        <footer>
+          <span>ESP32 WROOM • Sensor TDS • DS18B20 waterproof • MQTT HiveMQ Cloud</span>
+          <span>Update terakhir: <b>{lastText}</b></span>
+        </footer>
+      </div>
+    </main>
+  );
+}
