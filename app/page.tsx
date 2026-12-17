@@ -1,30 +1,64 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import mqtt, { type MqttClient } from "mqtt";
 
 type Reading = { ppm: number; suhu: number; ec: number; t: number };
 type Conn = "wait" | "ok" | "off";
+type Threshold = { id: string; label: string; maxPpm: number | null; color: string };
 
 const TOPIC = process.env.NEXT_PUBLIC_MQTT_TOPIC || "iot/air/data";
 const HOST = process.env.NEXT_PUBLIC_MQTT_HOST || "";
 const USERNAME = process.env.NEXT_PUBLIC_MQTT_USERNAME || "";
 const PASSWORD = process.env.NEXT_PUBLIC_MQTT_PASSWORD || "";
 const MAX_POINTS = 60;
+const LS_KEY = "ppm-thresholds-v1";
 
-function statusOf(ppm: number | null) {
-  if (ppm === null)
-    return { key: "baik", label: "—", icon: "…", note: "menunggu data" };
-  if (ppm < 300)
-    return { key: "baik", label: "BAIK", icon: "✓", note: "< 300 ppm\n(contoh ambang)" };
-  if (ppm <= 600)
-    return { key: "cukup", label: "CUKUP", icon: "!", note: "300–600 ppm\n(contoh ambang)" };
-  return {
-    key: "perhatian",
-    label: "PERLU PERHATIAN",
-    icon: "✕",
-    note: "> 600 ppm\n(contoh ambang)",
-  };
+const DEFAULT_THRESHOLDS: Threshold[] = [
+  { id: "baik", label: "Baik", maxPpm: 300, color: "#1faa59" },
+  { id: "cukup", label: "Cukup", maxPpm: 600, color: "#f5a623" },
+  { id: "perhatian", label: "Perlu Perhatian", maxPpm: null, color: "#d92d20" },
+];
+
+const PALETTE = ["#1faa59", "#f5a623", "#d92d20", "#29b6f6", "#ab47bc", "#26a69a", "#ef6c00", "#5c6bc0"];
+
+function sortThresholds(list: Threshold[]): Threshold[] {
+  const finite = list.filter((t) => t.maxPpm !== null).sort((a, b) => (a.maxPpm ?? 0) - (b.maxPpm ?? 0));
+  const unbounded = list.filter((t) => t.maxPpm === null);
+  return [...finite, ...unbounded];
+}
+
+function normalize(list: Threshold[]): Threshold[] {
+  let out = sortThresholds(list.filter((t) => t && typeof t.label === "string" && t.color));
+  if (out.length === 0) out = [...DEFAULT_THRESHOLDS];
+  // exactly one unbounded threshold, always last
+  out = out.map((t, i) => (i === out.length - 1 ? { ...t, maxPpm: null } : { ...t, maxPpm: t.maxPpm ?? 100 }));
+  // fix invalid / duplicate / non-increasing bounds
+  let prev = 0;
+  out = out.map((t) => {
+    if (t.maxPpm === null) return t;
+    let v = Math.round(t.maxPpm);
+    if (!isFinite(v) || v <= prev) v = prev + 50;
+    prev = v;
+    return { ...t, maxPpm: v };
+  });
+  return out;
+}
+
+function statusOf(ppm: number | null, thresholds: Threshold[]) {
+  if (ppm === null) return null;
+  for (const t of thresholds) {
+    if (t.maxPpm === null || ppm <= t.maxPpm) return t;
+  }
+  return thresholds[thresholds.length - 1];
+}
+
+function rangeText(list: Threshold[], i: number) {
+  const t = list[i];
+  const prev = i > 0 ? list[i - 1].maxPpm : null;
+  if (t.maxPpm === null) return prev !== null ? `> ${prev} ppm` : "semua nilai";
+  if (prev === null) return `≤ ${t.maxPpm} ppm`;
+  return `${prev}–${t.maxPpm} ppm`;
 }
 
 function fmt(n: number | null, digits = 0) {
@@ -35,45 +69,50 @@ function fmt(n: number | null, digits = 0) {
   });
 }
 
-function Gauge({ ppm }: { ppm: number | null }) {
-  const max = 1000;
+function Gauge({ ppm, thresholds }: { ppm: number | null; thresholds: Threshold[] }) {
+  const finite = thresholds.map((t) => t.maxPpm).filter((v): v is number => v !== null);
+  const max = Math.max(1000, ...finite.map((v) => v * 1.4));
   const frac = ppm === null ? 0 : Math.min(Math.max(ppm / max, 0), 1);
-  const angle = Math.PI * (1 - frac); // 180° .. 0°
+  const angle = Math.PI * (1 - frac);
   const cx = 130, cy = 118, r = 96;
   const nx = cx + (r - 18) * Math.cos(angle);
   const ny = cy - (r - 18) * Math.sin(angle);
-  const arc = (from: number, to: number, color: string) => {
+  const arc = (from: number, to: number, color: string, key: string) => {
     const a1 = Math.PI * (1 - from), a2 = Math.PI * (1 - to);
     const x1 = cx + r * Math.cos(a1), y1 = cy - r * Math.sin(a1);
     const x2 = cx + r * Math.cos(a2), y2 = cy - r * Math.sin(a2);
+    const large = to - from > 0.5 ? 1 : 0;
     return (
-      <path
-        d={`M ${x1} ${y1} A ${r} ${r} 0 0 1 ${x2} ${y2}`}
-        fill="none" stroke={color} strokeWidth="26" strokeLinecap="butt"
-      />
+      <path key={key} d={`M ${x1} ${y1} A ${r} ${r} 0 ${large} 1 ${x2} ${y2}`}
+        fill="none" stroke={color} strokeWidth="26" strokeLinecap="butt" />
     );
   };
+  let start = 0;
+  const zones = thresholds.map((t) => {
+    const end = t.maxPpm === null ? 1 : Math.min(t.maxPpm / max, 1);
+    const z = arc(start, Math.max(end, start + 0.004), t.color, t.id);
+    start = end;
+    return z;
+  });
   return (
     <svg viewBox="0 0 260 140" style={{ width: "100%", maxWidth: 300, marginTop: 8 }} role="img" aria-label="Gauge PPM">
-      {arc(0, 0.3, "#1faa59")}
-      {arc(0.305, 0.6, "#f5a623")}
-      {arc(0.605, 1, "#d92d20")}
+      {zones}
       <line x1={cx} y1={cy} x2={nx} y2={ny} stroke="#fff" strokeWidth="5" strokeLinecap="round" />
       <circle cx={cx} cy={cy} r="11" fill="#fff" />
       <text x="14" y="138" fill="#a8d4ee" fontSize="14">0</text>
-      <text x="208" y="138" fill="#a8d4ee" fontSize="14">1000+</text>
+      <text x="196" y="138" fill="#a8d4ee" fontSize="14">{Math.round(max)}+</text>
     </svg>
   );
 }
 
-function Chart({ data }: { data: Reading[] }) {
+function Chart({ data, thresholds }: { data: Reading[]; thresholds: Threshold[] }) {
   const W = 720, H = 240, padL = 44, padR = 14, padT = 16, padB = 26;
   const iw = W - padL - padR, ih = H - padT - padB;
-  const ppmMax = Math.max(400, ...data.map((d) => d.ppm)) * 1.15;
+  const finite = thresholds.map((t) => t.maxPpm).filter((v): v is number => v !== null);
+  const ppmMax = Math.max(400, ...data.map((d) => d.ppm), ...finite.map((v) => v * 1.08)) * 1.12;
   const x = (i: number) => padL + (data.length <= 1 ? iw / 2 : (i / (MAX_POINTS - 1)) * iw + ((MAX_POINTS - data.length) / (MAX_POINTS - 1)) * iw);
   const yPpm = (v: number) => padT + ih - (v / ppmMax) * ih;
-  const ySuhu = (v: number) => padT + ih - ((v - 20) / 20) * ih; // 20–40 °C
-  const line = (pts: string[]) => pts.join(" ");
+  const ySuhu = (v: number) => padT + ih - ((v - 20) / 20) * ih;
   const ppmPts = data.map((d, i) => `${x(i)},${yPpm(d.ppm)}`);
   const suhuPts = data.map((d, i) => `${x(i)},${ySuhu(d.suhu)}`);
   const area =
@@ -90,13 +129,20 @@ function Chart({ data }: { data: Reading[] }) {
           </text>
         </g>
       ))}
-      <line x1={padL} x2={W - padR} y1={yPpm(300)} y2={yPpm(300)} stroke="#f5a623" strokeWidth="2" strokeDasharray="7 6" />
-      <text x={W - padR} y={yPpm(300) - 7} fill="#ffc44d" fontSize="13" textAnchor="end">ambang 300</text>
+      {thresholds.filter((t) => t.maxPpm !== null).map((t) => (
+        <g key={t.id}>
+          <line x1={padL} x2={W - padR} y1={yPpm(t.maxPpm as number)} y2={yPpm(t.maxPpm as number)}
+            stroke={t.color} strokeWidth="2" strokeDasharray="7 6" opacity="0.95" />
+          <text x={W - padR} y={yPpm(t.maxPpm as number) - 6} fill={t.color} fontSize="13" fontWeight="700" textAnchor="end">
+            {t.label} {t.maxPpm}
+          </text>
+        </g>
+      ))}
       {area && <path d={area} fill="rgba(41,182,246,0.22)" />}
       {data.length > 1 && (
         <>
-          <polyline points={line(ppmPts)} fill="none" stroke="#29b6f6" strokeWidth="3.5" strokeLinejoin="round" strokeLinecap="round" />
-          <polyline points={line(suhuPts)} fill="none" stroke="#ffb74d" strokeWidth="2.5" strokeLinejoin="round" strokeLinecap="round" />
+          <polyline points={ppmPts.join(" ")} fill="none" stroke="#29b6f6" strokeWidth="3.5" strokeLinejoin="round" strokeLinecap="round" />
+          <polyline points={suhuPts.join(" ")} fill="none" stroke="#ffb74d" strokeWidth="2.5" strokeLinejoin="round" strokeLinecap="round" />
         </>
       )}
       {data.length > 0 && (
@@ -118,21 +164,53 @@ export default function Page() {
   const [demo, setDemo] = useState(false);
   const [history, setHistory] = useState<Reading[]>([]);
   const [lastAt, setLastAt] = useState<Date | null>(null);
+  const [thresholds, setThresholds] = useState<Threshold[]>(DEFAULT_THRESHOLDS);
   const demoRef = useRef(false);
   demoRef.current = demo;
+
+  // load saved thresholds
+  useEffect(() => {
+    try {
+      const raw = localStorage.getItem(LS_KEY);
+      if (raw) setThresholds(normalize(JSON.parse(raw)));
+    } catch { /* keep defaults */ }
+  }, []);
+
+  const saveThresholds = (list: Threshold[]) => {
+    const norm = normalize(list);
+    setThresholds(norm);
+    try { localStorage.setItem(LS_KEY, JSON.stringify(norm)); } catch { /* ignore */ }
+  };
+
+  const updateThreshold = (id: string, patch: Partial<Threshold>) =>
+    saveThresholds(thresholds.map((t) => (t.id === id ? { ...t, ...patch } : t)));
+
+  const addThreshold = () => {
+    const finite = thresholds.map((t) => t.maxPpm).filter((v): v is number => v !== null);
+    const next = (finite.length ? Math.max(...finite) : 0) + 100;
+    const color = PALETTE[thresholds.length % PALETTE.length];
+    saveThresholds([
+      ...thresholds.slice(0, -1),
+      { id: `t-${Date.now()}`, label: "Ambang Baru", maxPpm: next, color },
+      thresholds[thresholds.length - 1],
+    ]);
+  };
+
+  const removeThreshold = (id: string) => {
+    if (thresholds.length <= 1) return;
+    saveThresholds(thresholds.filter((t) => t.id !== id));
+  };
 
   const push = (r: Omit<Reading, "t">) => {
     setHistory((h) => [...h.slice(-(MAX_POINTS - 1)), { ...r, t: Date.now() }]);
     setLastAt(new Date());
   };
 
-  // ?demo=1 auto-enables demo mode (also seeds history so chart looks alive)
   useEffect(() => {
     const q = new URLSearchParams(window.location.search);
     if (q.get("demo") === "1") setDemo(true);
   }, []);
 
-  // MQTT connection (always on; demo data only shown while demo active)
   useEffect(() => {
     if (!HOST) { setConn("off"); return; }
     const client: MqttClient = mqtt.connect(`wss://${HOST}:8884/mqtt`, {
@@ -161,15 +239,12 @@ export default function Page() {
         if (!isFinite(ppm)) return;
         if (!isFinite(ec)) ec = ppm * 2;
         push({ ppm, suhu: isFinite(suhu) ? suhu : 0, ec });
-      } catch {
-        /* ignore malformed */
-      }
+      } catch { /* ignore malformed */ }
     });
     return () => { client.end(true); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Demo simulator
   useEffect(() => {
     if (!demo) return;
     let ppm = 245, suhu = 28.4;
@@ -195,14 +270,10 @@ export default function Page() {
   }, [demo]);
 
   const last = history.length ? history[history.length - 1] : null;
-  const st = statusOf(last ? last.ppm : null);
-  const connText = demo
-    ? "Mode Demo aktif"
-    : conn === "ok"
-      ? "Terhubung MQTT"
-      : conn === "wait"
-        ? "Menghubungkan…"
-        : "Terputus";
+  const st = statusOf(last ? last.ppm : null, thresholds);
+  const stIndex = st ? thresholds.findIndex((t) => t.id === st.id) : -1;
+  const stIcon = !st ? "…" : stIndex === 0 ? "✓" : stIndex === thresholds.length - 1 ? "✕" : "!";
+  const connText = demo ? "Mode Demo aktif" : conn === "ok" ? "Terhubung MQTT" : conn === "wait" ? "Menghubungkan…" : "Terputus";
   const lastText = lastAt
     ? lastAt.toLocaleTimeString("id-ID", { timeZone: "Asia/Jakarta", hour12: false }) + " WIB"
     : "—";
@@ -216,9 +287,7 @@ export default function Page() {
             <p className="sub" style={{ fontWeight: 700, color: "#7fd8f7" }}>
               Fakultas Ilmu Komputer Universitas Narotama
             </p>
-            <p className="sub">
-              Mata Kuliah: Internet of Things (IoT)
-            </p>
+            <p className="sub">Mata Kuliah: Internet of Things (IoT)</p>
             <p className="sub">
               HiveMQ Cloud &nbsp;•&nbsp; topic: <b>{TOPIC}</b> &nbsp;•&nbsp; update tiap 5 detik
             </p>
@@ -247,7 +316,7 @@ export default function Page() {
           <div className="card">
             <h2>Kadar TDS / PPM</h2>
             <div className="big">{fmt(last?.ppm ?? null)} <small>ppm</small></div>
-            <Gauge ppm={last?.ppm ?? null} />
+            <Gauge ppm={last?.ppm ?? null} thresholds={thresholds} />
           </div>
           <div className="card">
             <h2>Suhu Air</h2>
@@ -255,11 +324,18 @@ export default function Page() {
             <div className="big">{fmt(last?.suhu ?? null, 1)} <small>°C</small></div>
             <p className="note">DS18B20 waterproof<br />kompensasi ke 25 °C</p>
           </div>
-          <div className={`card status-card ${st.key}`}>
-            <h2>Status Air</h2>
-            <div className="status-icon">{st.icon}</div>
-            <div className="big" style={{ fontSize: st.label.length > 6 ? 34 : undefined }}>{st.label}</div>
-            <p className="note" style={{ whiteSpace: "pre-line" }}>{st.note}</p>
+          <div
+            className="card status-card"
+            style={st ? { background: `${st.color}33`, borderColor: st.color } : undefined}
+          >
+            <h2 style={st ? { color: st.color } : undefined}>Status Air</h2>
+            <div className="status-icon" style={st ? { color: st.color } : undefined}>{stIcon}</div>
+            <div className="big" style={{ fontSize: (st?.label.length ?? 0) > 6 ? 34 : undefined }}>
+              {st ? st.label.toUpperCase() : "—"}
+            </div>
+            <p className="note" style={{ whiteSpace: "pre-line" }}>
+              {st ? `${rangeText(thresholds, stIndex)}\n(ambang dapat diedit)` : "menunggu data"}
+            </p>
           </div>
           <div className="card">
             <h2>EC (25 °C)</h2>
@@ -275,18 +351,91 @@ export default function Page() {
             <div className="legend">
               <span>PPM</span>
               <span className="lg-suhu">Suhu air (°C, skala 20–40)</span>
-              <span className="lg-ambang">Ambang 300 ppm</span>
+              {thresholds.filter((t) => t.maxPpm !== null).map((t) => (
+                <span key={t.id} className="lg-ambang" style={{ ["--lg" as string]: t.color }}>
+                  Ambang {t.label} {t.maxPpm}
+                </span>
+              ))}
             </div>
-            <Chart data={history} />
+            <Chart data={history} thresholds={thresholds} />
           </div>
           <div className="card">
-            <h2>Contoh Ambang Status</h2>
+            <h2>Ambang Status</h2>
             <ul className="threshold-list">
-              <li><span className="tdot" style={{ background: "#1faa59" }} /> &lt; 300 ppm — Baik</li>
-              <li><span className="tdot" style={{ background: "#f5a623" }} /> 300–600 ppm — Cukup</li>
-              <li><span className="tdot" style={{ background: "#d92d20" }} /> &gt; 600 ppm — Perlu perhatian</li>
+              {thresholds.map((t, i) => (
+                <li key={t.id}>
+                  <span className="tdot" style={{ background: t.color }} />
+                  {rangeText(thresholds, i)} — {t.label}
+                </li>
+              ))}
             </ul>
-            <p className="note">Ambang disesuaikan<br />kebutuhan air</p>
+            <p className="note">Ambang dapat diedit<br />di pengaturan di bawah</p>
+          </div>
+        </section>
+
+        <section className="card settings-card">
+          <h2>Pengaturan Ambang Status</h2>
+          <p className="note" style={{ marginTop: 0, marginBottom: 14 }}>
+            Edit nama, batas maksimum (ppm), dan warna tiap ambang, atau tambah ambang baru.
+            Setiap ambang tampil sebagai garis putus-putus di grafik. Pengaturan tersimpan di browser ini.
+          </p>
+          <div className="th-rows">
+            {thresholds.map((t, i) => (
+              <div className="th-row" key={t.id}>
+                <input
+                  type="color"
+                  className="th-color"
+                  value={t.color}
+                  onChange={(e) => updateThreshold(t.id, { color: e.target.value })}
+                  aria-label={`Warna ambang ${t.label}`}
+                />
+                <input
+                  type="text"
+                  className="th-label"
+                  value={t.label}
+                  maxLength={30}
+                  onChange={(e) => updateThreshold(t.id, { label: e.target.value })}
+                  aria-label="Nama ambang"
+                  placeholder="Nama ambang"
+                />
+                {t.maxPpm === null ? (
+                  <span className="th-max th-inf" title="Ambang teratas, tanpa batas maksimum">
+                    {i > 0 ? `> ${thresholds[i - 1].maxPpm}` : "∞"} ppm
+                  </span>
+                ) : (
+                  <span className="th-max-wrap">
+                    <input
+                      type="number"
+                      className="th-max"
+                      value={t.maxPpm}
+                      min={1}
+                      step={10}
+                      onChange={(e) => {
+                        const v = Number(e.target.value);
+                        if (isFinite(v) && v > 0) updateThreshold(t.id, { maxPpm: v });
+                      }}
+                      aria-label={`Batas maksimum ${t.label} (ppm)`}
+                    />
+                    <span className="th-unit">ppm</span>
+                  </span>
+                )}
+                <button
+                  className="th-del"
+                  onClick={() => removeThreshold(t.id)}
+                  disabled={thresholds.length <= 1}
+                  aria-label={`Hapus ambang ${t.label}`}
+                  title="Hapus ambang"
+                >
+                  ✕
+                </button>
+              </div>
+            ))}
+          </div>
+          <div className="th-actions">
+            <button className="demo-btn" onClick={addThreshold}>＋ Tambah Ambang</button>
+            <button className="demo-btn" onClick={() => saveThresholds(DEFAULT_THRESHOLDS)}>
+              Reset ke Default
+            </button>
           </div>
         </section>
 
