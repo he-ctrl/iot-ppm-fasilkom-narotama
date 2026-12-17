@@ -11,7 +11,8 @@ const TOPIC = process.env.NEXT_PUBLIC_MQTT_TOPIC || "iot/air/data";
 const HOST = process.env.NEXT_PUBLIC_MQTT_HOST || "";
 const USERNAME = process.env.NEXT_PUBLIC_MQTT_USERNAME || "";
 const PASSWORD = process.env.NEXT_PUBLIC_MQTT_PASSWORD || "";
-const MAX_POINTS = 60;
+const MAX_POINTS = 1000;
+const MAX_CHART_POINTS = 240;
 const LS_KEY = "ppm-thresholds-v1";
 
 const DEFAULT_THRESHOLDS: Threshold[] = [
@@ -105,12 +106,19 @@ function Gauge({ ppm, thresholds }: { ppm: number | null; thresholds: Threshold[
   );
 }
 
-function Chart({ data, thresholds }: { data: Reading[]; thresholds: Threshold[] }) {
+function Chart({ data: allData, thresholds }: { data: Reading[]; thresholds: Threshold[] }) {
   const W = 720, H = 240, padL = 44, padR = 14, padT = 16, padB = 26;
   const iw = W - padL - padR, ih = H - padT - padB;
+  // Render at most 240 evenly sampled points so a full 1000-entry history stays smooth.
+  const data =
+    allData.length <= MAX_CHART_POINTS
+      ? allData
+      : Array.from({ length: MAX_CHART_POINTS }, (_, i) =>
+          allData[Math.round((i * (allData.length - 1)) / (MAX_CHART_POINTS - 1))],
+        );
   const finite = thresholds.map((t) => t.maxPpm).filter((v): v is number => v !== null);
-  const ppmMax = Math.max(400, ...data.map((d) => d.ppm), ...finite.map((v) => v * 1.08)) * 1.12;
-  const x = (i: number) => padL + (data.length <= 1 ? iw / 2 : (i / (MAX_POINTS - 1)) * iw + ((MAX_POINTS - data.length) / (MAX_POINTS - 1)) * iw);
+  const ppmMax = Math.max(400, ...allData.map((d) => d.ppm), ...finite.map((v) => v * 1.08)) * 1.12;
+  const x = (i: number) => padL + (data.length <= 1 ? iw / 2 : (i / (data.length - 1)) * iw);
   const yPpm = (v: number) => padT + ih - (v / ppmMax) * ih;
   const ySuhu = (v: number) => padT + ih - ((v - 20) / 20) * ih;
   const ppmPts = data.map((d, i) => `${x(i)},${yPpm(d.ppm)}`);
@@ -165,6 +173,8 @@ export default function Page() {
   const [history, setHistory] = useState<Reading[]>([]);
   const [lastAt, setLastAt] = useState<Date | null>(null);
   const [thresholds, setThresholds] = useState<Threshold[]>(DEFAULT_THRESHOLDS);
+  const [historyMsg, setHistoryMsg] = useState("");
+  const [deletingHistory, setDeletingHistory] = useState(false);
   const demoRef = useRef(false);
   demoRef.current = demo;
 
@@ -201,14 +211,61 @@ export default function Page() {
     saveThresholds(thresholds.filter((t) => t.id !== id));
   };
 
-  const push = (r: Omit<Reading, "t">) => {
-    setHistory((h) => [...h.slice(-(MAX_POINTS - 1)), { ...r, t: Date.now() }]);
-    setLastAt(new Date());
+  const push = (r: Reading) => {
+    setHistory((h) => [...h.slice(-(MAX_POINTS - 1)), r]);
+    setLastAt(new Date(r.t));
+  };
+
+  const loadHistory = async () => {
+    try {
+      const response = await fetch("/api/data", { cache: "no-store" });
+      const payload = await response.json();
+      if (!response.ok || !payload?.ok || !Array.isArray(payload.data)) return;
+      const rows = payload.data
+        .filter(
+          (r: Reading) =>
+            r && [r.ppm, r.suhu, r.ec, r.t].every((v) => Number.isFinite(Number(v))),
+        )
+        .slice(-MAX_POINTS);
+      if (rows.length > 0 && !demoRef.current) {
+        setHistory(rows);
+        setLastAt(new Date(rows[rows.length - 1].t));
+      }
+    } catch {
+      // Storage is optional for realtime use; keep the dashboard working without it.
+    }
+  };
+
+  const deleteHistory = async () => {
+    const confirmed = window.confirm(
+      "Yakin mau menghapus semua data history? Data yang sudah terhapus tidak bisa dikembalikan.",
+    );
+    if (!confirmed) return;
+
+    setDeletingHistory(true);
+    setHistoryMsg("");
+    try {
+      const response = await fetch("/api/data", { method: "DELETE" });
+      const payload = await response.json().catch(() => null);
+      if (!response.ok || !payload?.ok) throw new Error("delete failed");
+      setHistory([]);
+      setLastAt(null);
+      setHistoryMsg("Semua history berhasil dihapus.");
+    } catch {
+      setHistoryMsg("History gagal dihapus. Coba lagi nanti.");
+    } finally {
+      setDeletingHistory(false);
+    }
   };
 
   useEffect(() => {
     const q = new URLSearchParams(window.location.search);
-    if (q.get("demo") === "1") setDemo(true);
+    if (q.get("demo") === "1") {
+      setDemo(true);
+    } else {
+      void loadHistory();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   useEffect(() => {
@@ -238,7 +295,22 @@ export default function Page() {
         let ec = Number(j.ec);
         if (!isFinite(ppm)) return;
         if (!isFinite(ec)) ec = ppm * 2;
-        push({ ppm, suhu: isFinite(suhu) ? suhu : 0, ec });
+        const reading: Reading = {
+          ppm,
+          suhu: isFinite(suhu) ? suhu : 0,
+          ec,
+          t: Date.now(),
+        };
+        push(reading);
+        // Fire-and-forget: Redis keeps the newest 1000 readings as a queue.
+        void fetch("/api/data", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(reading),
+          keepalive: true,
+        }).catch(() => {
+          // Realtime display should continue even if history storage is unavailable.
+        });
       } catch { /* ignore malformed */ }
     });
     return () => { client.end(true); };
@@ -263,7 +335,7 @@ export default function Page() {
       ppm = Math.min(285, Math.max(215, ppm));
       suhu += (Math.random() - 0.5) * 0.4 + (28.5 - suhu) * 0.05;
       suhu = Math.min(30, Math.max(27, suhu));
-      push({ ppm, suhu, ec: ppm * 2 });
+      push({ ppm, suhu, ec: ppm * 2, t: Date.now() });
     }, 3000);
     return () => clearInterval(id);
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -298,7 +370,15 @@ export default function Page() {
             </div>
             <button
               className={`demo-btn ${demo ? "on" : ""}`}
-              onClick={() => { setDemo(!demo); if (demo) setHistory([]); }}
+              onClick={() => {
+                const nextDemo = !demo;
+                setDemo(nextDemo);
+                if (!nextDemo) {
+                  setHistory([]);
+                  setLastAt(null);
+                  window.setTimeout(() => void loadHistory(), 0);
+                }
+              }}
               aria-pressed={demo}
             >
               {demo ? "Matikan Mode Demo" : "Mode Demo"}
@@ -358,6 +438,19 @@ export default function Page() {
               ))}
             </div>
             <Chart data={history} thresholds={thresholds} />
+            <div className="history-actions">
+              <span className="history-count">
+                {history.length.toLocaleString("id-ID")} / 1.000 data tersimpan
+              </span>
+              <button
+                className="delete-history-btn"
+                onClick={deleteHistory}
+                disabled={deletingHistory}
+              >
+                {deletingHistory ? "Menghapus…" : "Hapus History"}
+              </button>
+            </div>
+            {historyMsg && <p className="history-msg" role="status">{historyMsg}</p>}
           </div>
           <div className="card">
             <h2>Ambang Status</h2>
