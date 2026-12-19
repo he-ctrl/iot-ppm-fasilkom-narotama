@@ -107,6 +107,10 @@ function Gauge({ ppm, thresholds }: { ppm: number | null; thresholds: Threshold[
 }
 
 function Chart({ data: allData, thresholds }: { data: Reading[]; thresholds: Threshold[] }) {
+  // Tooltip: index (into the sampled `data`) of the point being inspected,
+  // via hover (desktop) or tap/click (phone). Tapping the same point again
+  // or moving the mouse away dismisses it.
+  const [activeIdx, setActiveIdx] = useState<number | null>(null);
   const W = 720, H = 240, padL = 44, padR = 14, padT = 16, padB = 26;
   const iw = W - padL - padR, ih = H - padT - padB;
   // Render at most 240 evenly sampled points so a full 1000-entry history stays smooth.
@@ -119,16 +123,51 @@ function Chart({ data: allData, thresholds }: { data: Reading[]; thresholds: Thr
   const finite = thresholds.map((t) => t.maxPpm).filter((v): v is number => v !== null);
   const ppmMax = Math.max(400, ...allData.map((d) => d.ppm), ...finite.map((v) => v * 1.08)) * 1.12;
   const x = (i: number) => padL + (data.length <= 1 ? iw / 2 : (i / (data.length - 1)) * iw);
-  const yPpm = (v: number) => padT + ih - (v / ppmMax) * ih;
-  const ySuhu = (v: number) => padT + ih - ((v - 20) / 20) * ih;
+  // Clamp every plotted point to the plot area so a line can never render
+  // below the 0 line or above the top of the chart.
+  const clampY = (y: number) => Math.min(padT + ih, Math.max(padT, y));
+  const yPpm = (v: number) => clampY(padT + ih - (v / ppmMax) * ih);
+  // Temperature uses a fixed 0–40 °C scale mapped onto the chart height,
+  // so cold water (e.g. 16 °C) stays inside the plot instead of dipping
+  // below zero like the old 20–40 scale did.
+  const ySuhu = (v: number) => clampY(padT + ih - (v / 40) * ih);
   const ppmPts = data.map((d, i) => `${x(i)},${yPpm(d.ppm)}`);
   const suhuPts = data.map((d, i) => `${x(i)},${ySuhu(d.suhu)}`);
   const area =
     data.length > 1
       ? `M ${ppmPts.join(" L ")} L ${x(data.length - 1)},${padT + ih} L ${x(0)},${padT + ih} Z`
       : "";
+  const nearestIdx = (clientX: number, target: SVGSVGElement) => {
+    if (data.length === 0) return null;
+    const rect = target.getBoundingClientRect();
+    const vx = ((clientX - rect.left) / rect.width) * W;
+    const frac = data.length <= 1 ? 0 : (vx - padL) / iw;
+    return Math.min(data.length - 1, Math.max(0, Math.round(frac * (data.length - 1))));
+  };
+  const active = activeIdx !== null && activeIdx < data.length ? data[activeIdx] : null;
+  const activeX = active ? x(activeIdx as number) : 0;
+  const tipW = 236, tipH = 92;
+  const tipX = Math.min(W - padR - tipW, Math.max(padL, activeX > W / 2 ? activeX - tipW - 14 : activeX + 14));
+  const tipY = padT + 4;
+  const fmtWaktu = (t: number) =>
+    new Date(t).toLocaleString("id-ID", {
+      timeZone: "Asia/Jakarta", day: "2-digit", month: "short", year: "numeric",
+      hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false,
+    }) + " WIB";
   return (
-    <svg viewBox={`0 0 ${W} ${H}`} style={{ width: "100%", height: "auto" }} role="img" aria-label="Grafik realtime PPM">
+    <svg viewBox={`0 0 ${W} ${H}`} style={{ width: "100%", height: "auto", touchAction: "pan-y", cursor: "crosshair" }}
+      role="img" aria-label="Grafik realtime PPM"
+      onMouseMove={(e) => setActiveIdx(nearestIdx(e.clientX, e.currentTarget))}
+      onMouseLeave={() => setActiveIdx(null)}
+      onClick={(e) => {
+        const idx = nearestIdx(e.clientX, e.currentTarget);
+        setActiveIdx((prev) => (prev === idx ? null : idx));
+      }}
+      onTouchStart={(e) => {
+        const idx = nearestIdx(e.touches[0].clientX, e.currentTarget);
+        setActiveIdx((prev) => (prev === idx ? null : idx));
+      }}
+      onTouchMove={(e) => setActiveIdx(nearestIdx(e.touches[0].clientX, e.currentTarget))}>
       {[0, 0.25, 0.5, 0.75, 1].map((f) => (
         <g key={f}>
           <line x1={padL} x2={W - padR} y1={padT + ih * f} y2={padT + ih * f} stroke="rgba(127,216,247,0.14)" />
@@ -155,6 +194,19 @@ function Chart({ data: allData, thresholds }: { data: Reading[]; thresholds: Thr
       )}
       {data.length > 0 && (
         <circle cx={x(data.length - 1)} cy={yPpm(data[data.length - 1].ppm)} r="5" fill="#29b6f6" stroke="#fff" strokeWidth="2" />
+      )}
+      {active && (
+        <g pointerEvents="none">
+          <line x1={activeX} x2={activeX} y1={padT} y2={padT + ih} stroke="rgba(255,255,255,0.55)" strokeWidth="1.5" strokeDasharray="4 4" />
+          <circle cx={activeX} cy={yPpm(active.ppm)} r="6" fill="#29b6f6" stroke="#fff" strokeWidth="2.5" />
+          <circle cx={activeX} cy={ySuhu(active.suhu)} r="6" fill="#ffb74d" stroke="#fff" strokeWidth="2.5" />
+          <rect x={tipX} y={tipY} width={tipW} height={tipH} rx="10"
+            fill="rgba(4,32,54,0.94)" stroke="rgba(94,200,240,0.65)" strokeWidth="1.5" />
+          <text x={tipX + 12} y={tipY + 22} fill="#cfeeff" fontSize="14.5" fontWeight="700">{fmtWaktu(active.t)}</text>
+          <text x={tipX + 12} y={tipY + 44} fill="#29b6f6" fontSize="14.5">PPM: {active.ppm.toFixed(1)}</text>
+          <text x={tipX + 12} y={tipY + 64} fill="#ffb74d" fontSize="14.5">Suhu air: {active.suhu.toFixed(1)} °C</text>
+          <text x={tipX + 12} y={tipY + 84} fill="#8fc3e2" fontSize="14.5">EC: {Math.round(active.ec)} µS/cm</text>
+        </g>
       )}
       {data.length === 0 && (
         <text x={W / 2} y={H / 2} fill="#8fc3e2" fontSize="16" textAnchor="middle">
@@ -430,7 +482,7 @@ export default function Page() {
             <h2>Grafik Realtime — PPM &amp; Suhu</h2>
             <div className="legend">
               <span>PPM</span>
-              <span className="lg-suhu">Suhu air (°C, skala 20–40)</span>
+              <span className="lg-suhu">Suhu air (°C, skala 0–40)</span>
               {thresholds.filter((t) => t.maxPpm !== null).map((t) => (
                 <span key={t.id} className="lg-ambang" style={{ ["--lg" as string]: t.color }}>
                   Ambang {t.label} {t.maxPpm}
